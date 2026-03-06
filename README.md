@@ -94,14 +94,16 @@ unix socket                        unix socket
 
 Teleport is detected by checking `ssh -G <host>` for `tsh` in the `ProxyCommand`. Override with `-m R` or `-m L`.
 
-## Qt applications
+## Desktop integration
 
-`wssh` sets `QT_QPA_PLATFORM=wayland` automatically, so Qt applications like qutebrowser work without extra configuration.
+- **Qt applications**: `wssh` sets `QT_QPA_PLATFORM=wayland` automatically, so Qt apps like qutebrowser work without extra configuration.
+- **Dark mode**: If your local desktop uses dark mode (detected via the freedesktop color-scheme portal), `wssh` forwards `GTK_THEME=Adwaita:dark` and `ADW_DEBUG_COLOR_SCHEME=prefer-dark` to remote GTK/libadwaita applications.
 
 ## Limitations
 
 - Uses a fixed TCP port, so only one `wssh` session per host can run at a time (override with `WSSH_PORT`)
 - Mode L requires three SSH sessions vs one for Mode R
+- In login-shell mode (`wssh host` with no command), only one GUI app can run at a time — launching a second app after the first exits will fail. Use `wssh host <command>` for reliable single-app sessions.
 - GPU buffer sharing (DMABUFs) may not work if the remote user lacks `/dev/dri/renderD128` permissions
 
 ## License
