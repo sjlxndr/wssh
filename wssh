@@ -1,0 +1,205 @@
+#!/bin/bash
+# wssh - waypipe over SSH, with automatic Teleport support
+#
+# Normally, `waypipe ssh` uses Unix socket forwarding (-R with StreamLocalForward).
+# Teleport's SSH nodes don't support this. wssh bridges waypipe over TCP instead,
+# auto-detecting Teleport and choosing the right forwarding mode.
+#
+# Mode R (plain SSH):  ssh -R  — single session, remote forwards TCP back to local
+# Mode L (Teleport):   ssh -L  — local forwards TCP to remote, multiple sessions
+
+set -e
+
+usage() {
+    cat >&2 <<EOF
+Usage: wssh [-c compress] [-d] [-m R|L] <host> [command] [args...]
+  -c   compression: lz4, zstd, none (default: zstd)
+  -d   enable debug output
+  -m   forwarding mode: R (remote forward) or L (local forward)
+       Auto-detected from SSH config if not specified.
+EOF
+    exit 1
+}
+
+PORT=${WSSH_PORT:-19876}
+COMPRESS=${WSSH_COMPRESS:-zstd}
+DEBUG=false
+MODE=""
+
+while getopts "c:dm:" opt; do
+    case $opt in
+        c) COMPRESS="$OPTARG" ;;
+        d) DEBUG=true ;;
+        m) MODE="${OPTARG^^}" ;;
+        *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+HOST="${1:-}"
+[ -z "$HOST" ] && usage
+shift
+
+# Auto-detect Teleport from SSH config
+if [ -z "$MODE" ]; then
+    if ssh -G "$HOST" 2>/dev/null | grep -qi 'proxycommand.*tsh'; then
+        MODE="L"
+    else
+        MODE="R"
+    fi
+fi
+
+# Debug/quiet settings
+if $DEBUG; then
+    QUIET=""
+    WP_FLAGS="-d -c $COMPRESS"
+    SOCAT_D="-d -d"
+else
+    QUIET="2>/dev/null"
+    WP_FLAGS="-c $COMPRESS"
+    SOCAT_D=""
+fi
+
+# Login shell support (no command = interactive shell)
+WAYPIPE_EXTRA=""
+SSH_TTY=""
+if [ $# -eq 0 ]; then
+    SSH_TTY="-t"
+    WAYPIPE_EXTRA="--login-shell"
+fi
+
+SOCK_CLIENT="/tmp/wssh-client-$$.sock"
+SOCK_SERVER="/tmp/wssh-server.sock"
+
+# Detect local dark mode preference via freedesktop portal
+DARK_ENV=""
+COLOR_SCHEME=$(dbus-send --session --print-reply --dest=org.freedesktop.portal.Desktop \
+    /org/freedesktop/portal/desktop org.freedesktop.portal.Settings.Read \
+    string:'org.freedesktop.appearance' string:'color-scheme' 2>/dev/null \
+    | grep -o 'uint32 [0-9]' | awk '{print $2}')
+if [ "$COLOR_SCHEME" = "1" ]; then
+    DARK_ENV="GTK_THEME=Adwaita:dark ADW_DEBUG_COLOR_SCHEME=prefer-dark"
+fi
+
+# Check local dependencies
+for cmd in waypipe socat; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Error: '$cmd' not found locally" >&2; exit 1; }
+done
+
+# Use tsh ssh for Teleport hosts, matching the SSH config user
+if [ "$MODE" = "L" ]; then
+    SSH_USER=$(ssh -G "$HOST" 2>/dev/null | awk '/^user /{print $2}')
+    TSH_LOGIN="${SSH_USER:+--login=$SSH_USER}"
+    RSSH="tsh ssh $TSH_LOGIN $HOST --"
+else
+    RSSH="ssh $HOST"
+fi
+
+# Check remote dependencies and get XDG_RUNTIME_DIR in one call
+REMOTE_INFO=$($RSSH sh -c '
+    m=""
+    command -v waypipe >/dev/null 2>&1 || m="${m:+$m }waypipe"
+    command -v socat >/dev/null 2>&1 || m="${m:+$m }socat"
+    d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    [ -d "$d" ] || d=/tmp
+    echo "$m|$d"
+' 2>/dev/null)
+MISSING="${REMOTE_INFO%|*}"
+REMOTE_XDG="${REMOTE_INFO#*|}"
+if [ -n "$MISSING" ]; then
+    echo "Error: missing on ${HOST}: ${MISSING}" >&2
+    echo "Install with: ssh ${HOST} 'sudo apt install ${MISSING}'" >&2
+    exit 1
+fi
+
+cleanup() {
+    trap - EXIT INT TERM
+    kill 0 2>/dev/null
+    rm -f "$SOCK_CLIENT"
+}
+trap cleanup EXIT INT TERM
+
+# Wait for a Unix socket to appear
+wait_socket() {
+    local sock="$1"
+    for _ in $(seq 1 30); do
+        [ -S "$sock" ] && return 0
+        sleep 0.1
+    done
+    echo "Error: socket $sock not created" >&2
+    return 1
+}
+
+# Wait for a TCP port to be listening (without connecting)
+wait_port() {
+    local port="$1"
+    for _ in $(seq 1 50); do
+        if ss -tln 2>/dev/null | grep -q ":$port "; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "Error: port $port not listening" >&2
+    return 1
+}
+
+if [ "$MODE" = "R" ]; then
+    #=== Mode R: ssh -R (single session) ===
+
+    # Start local waypipe client
+    eval waypipe $WP_FLAGS -s "$SOCK_CLIENT" client "$QUIET" &
+    wait_socket "$SOCK_CLIENT"
+
+    # Bridge local waypipe socket to TCP
+    eval socat $SOCAT_D TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr,fork \
+        UNIX-CONNECT:"$SOCK_CLIENT" "$QUIET" &
+    sleep 0.2
+
+    # Single SSH session: remote forward + remote socat bridge + waypipe server
+    # shellcheck disable=SC2029
+    ssh $SSH_TTY -R "$PORT:127.0.0.1:$PORT" "$HOST" "
+        cleanup() { kill \$(jobs -p) 2>/dev/null; rm -f '$SOCK_SERVER'; }
+        trap cleanup EXIT
+        rm -f '$SOCK_SERVER'
+        socat $SOCAT_D UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork TCP:127.0.0.1:$PORT $QUIET &
+        for i in \$(seq 1 30); do [ -S '$SOCK_SERVER' ] && break; sleep 0.1; done
+        if [ ! -S '$SOCK_SERVER' ]; then
+            echo 'Error: remote socat failed to create socket' >&2
+            exit 1
+        fi
+        export XDG_RUNTIME_DIR=$REMOTE_XDG
+        env QT_QPA_PLATFORM=wayland $DARK_ENV waypipe $WP_FLAGS -s $SOCK_SERVER $WAYPIPE_EXTRA server $* $QUIET
+    "
+
+else
+    #=== Mode L: ssh -L (Teleport compatible, multiple sessions) ===
+
+    # Clean up any stale remote socat from a previous run
+    tsh ssh $TSH_LOGIN "$HOST" -- pkill -f "socat.*$PORT.*wssh-server" 2>/dev/null || true
+    tsh ssh $TSH_LOGIN "$HOST" -- rm -f "$SOCK_SERVER" 2>/dev/null || true
+
+    # Start remote socat bridge: TCP listener <-> Unix socket listener
+    eval tsh ssh $TSH_LOGIN "$HOST" -- socat $SOCAT_D \
+        TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr \
+        UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork "$QUIET" &
+    sleep 1
+
+    # Start local waypipe client
+    eval waypipe $WP_FLAGS -s "$SOCK_CLIENT" client "$QUIET" &
+    wait_socket "$SOCK_CLIENT"
+
+    # Start tunnel: local PORT -> remote PORT
+    eval tsh ssh $TSH_LOGIN -L "$PORT:127.0.0.1:$PORT" "$HOST" -- tail -f /dev/null "$QUIET" &
+    wait_port "$PORT"
+
+    # Bridge local waypipe socket to tunnel
+    eval socat $SOCAT_D TCP:127.0.0.1:$PORT \
+        UNIX-CONNECT:"$SOCK_CLIENT" "$QUIET" &
+    sleep 0.5
+
+    # Run the app — blocks until it exits
+    eval tsh ssh $TSH_LOGIN $SSH_TTY "$HOST" -- env QT_QPA_PLATFORM=wayland \
+        XDG_RUNTIME_DIR="$REMOTE_XDG" $DARK_ENV \
+        waypipe $WP_FLAGS --unlink-socket -s "$SOCK_SERVER" \
+        $WAYPIPE_EXTRA server "$@" "$QUIET"
+fi
