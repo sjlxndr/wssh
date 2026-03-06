@@ -161,7 +161,7 @@ if [ "$MODE" = "R" ]; then
         cleanup() { kill \$(jobs -p) 2>/dev/null; rm -f '$SOCK_SERVER'; }
         trap cleanup EXIT
         rm -f '$SOCK_SERVER'
-        socat $SOCAT_D UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork TCP:127.0.0.1:$PORT $QUIET &
+        socat $SOCAT_D UNIX-LISTEN:$SOCK_SERVER,unlink-early TCP:127.0.0.1:$PORT $QUIET &
         for i in \$(seq 1 30); do [ -S '$SOCK_SERVER' ] && break; sleep 0.1; done
         if [ ! -S '$SOCK_SERVER' ]; then
             echo 'Error: remote socat failed to create socket' >&2
