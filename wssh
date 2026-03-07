@@ -2,34 +2,37 @@
 # wssh - waypipe over SSH, with automatic Teleport support
 #
 # Normally, `waypipe ssh` uses Unix socket forwarding (-R with StreamLocalForward).
-# Teleport's SSH nodes don't support this. wssh bridges waypipe over TCP instead,
-# auto-detecting Teleport and choosing the right forwarding mode.
+# Teleport's tsh ssh doesn't support -R. wssh bridges waypipe over TCP instead,
+# using tsh proxy ssh as a ProxyCommand for full OpenSSH compatibility.
 #
-# Mode R (plain SSH):  ssh -R  — single session, remote forwards TCP back to local
-# Mode L (Teleport):   ssh -L  — local forwards TCP to remote, multiple sessions
+# Mode R (default):    ssh -R  — single session, works with plain SSH and Teleport
+# Mode L (legacy):     tsh ssh -L — local forwards via tsh ssh, fallback only
 
 set -e
 
 usage() {
     cat >&2 <<EOF
-Usage: wssh [-c compress] [-d] [-m R|L] <host> [command] [args...]
+Usage: wssh [-c compress] [-d] [-e VAR=val] [-m R|L] <host> [command] [args...]
   -c   compression: lz4, zstd, none (default: zstd)
   -d   enable debug output
-  -m   forwarding mode: R (remote forward) or L (local forward)
-       Auto-detected from SSH config if not specified.
+  -e   set remote environment variable (repeatable)
+  -m   forwarding mode: R (remote forward, default) or L (local forward, legacy)
+       Teleport is auto-detected and handled via ProxyCommand.
 EOF
     exit 1
 }
 
-PORT=${WSSH_PORT:-19876}
+PORT=${WSSH_PORT:-$((19876 + RANDOM % 1000))}
 COMPRESS=${WSSH_COMPRESS:-zstd}
 DEBUG=false
 MODE=""
+USER_ENV=""
 
-while getopts "c:dm:" opt; do
+while getopts "c:de:m:" opt; do
     case $opt in
         c) COMPRESS="$OPTARG" ;;
         d) DEBUG=true ;;
+        e) USER_ENV="$USER_ENV $OPTARG" ;;
         m) MODE="${OPTARG^^}" ;;
         *) usage ;;
     esac
@@ -40,22 +43,24 @@ HOST="${1:-}"
 [ -z "$HOST" ] && usage
 shift
 
-# Auto-detect Teleport from SSH config
-if [ -z "$MODE" ]; then
-    if ssh -G "$HOST" 2>/dev/null | grep -qi 'proxycommand.*tsh'; then
-        MODE="L"
-    else
-        MODE="R"
+# Parse SSH config for host
+SSH_CONFIG=$(ssh -G "$HOST" 2>/dev/null)
+SSH_USER=$(echo "$SSH_CONFIG" | awk '/^user /{print $2}')
+
+# Detect Teleport — use tsh proxy ssh as ProxyCommand for full -R support
+SSH_PROXY=()
+if echo "$SSH_CONFIG" | grep -qi 'proxycommand.*tsh'; then
+    if ! echo "$SSH_CONFIG" | grep -qi 'proxycommand.*tsh proxy ssh'; then
+        SSH_PROXY=(-o "ProxyCommand=tsh proxy ssh ${SSH_USER:+$SSH_USER@}%h:%p")
     fi
 fi
+[ -z "$MODE" ] && MODE="R"
 
-# Debug/quiet settings
+# Debug settings
 if $DEBUG; then
-    QUIET=""
     WP_FLAGS="-d -c $COMPRESS"
     SOCAT_D="-d -d"
 else
-    QUIET="2>/dev/null"
     WP_FLAGS="-c $COMPRESS"
     SOCAT_D=""
 fi
@@ -69,7 +74,7 @@ if [ $# -eq 0 ]; then
 fi
 
 SOCK_CLIENT="/tmp/wssh-client-$$.sock"
-SOCK_SERVER="/tmp/wssh-server.sock"
+SOCK_SERVER="/tmp/wssh-server-$$.sock"
 
 # Detect local dark mode preference via freedesktop portal
 DARK_ENV=""
@@ -86,24 +91,23 @@ for cmd in waypipe socat; do
     command -v "$cmd" >/dev/null 2>&1 || { echo "Error: '$cmd' not found locally" >&2; exit 1; }
 done
 
-# Use tsh ssh for Teleport hosts, matching the SSH config user
+# Remote command execution
 if [ "$MODE" = "L" ]; then
-    SSH_USER=$(ssh -G "$HOST" 2>/dev/null | awk '/^user /{print $2}')
     TSH_LOGIN="${SSH_USER:+--login=$SSH_USER}"
-    RSSH="tsh ssh $TSH_LOGIN $HOST --"
+    rssh() { tsh ssh $TSH_LOGIN "$HOST" -- "$@"; }
 else
-    RSSH="ssh $HOST"
+    rssh() { ssh "${SSH_PROXY[@]}" "$HOST" "$@"; }
 fi
 
 # Check remote dependencies and get XDG_RUNTIME_DIR in one call
-REMOTE_INFO=$($RSSH sh -c '
+REMOTE_INFO=$(rssh '
     m=""
     command -v waypipe >/dev/null 2>&1 || m="${m:+$m }waypipe"
     command -v socat >/dev/null 2>&1 || m="${m:+$m }socat"
     d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     [ -d "$d" ] || d=/tmp
     echo "$m|$d"
-' 2>/dev/null)
+')
 MISSING="${REMOTE_INFO%|*}"
 REMOTE_XDG="${REMOTE_INFO#*|}"
 if [ -n "$MISSING" ]; then
@@ -147,59 +151,55 @@ if [ "$MODE" = "R" ]; then
     #=== Mode R: ssh -R (single session) ===
 
     # Start local waypipe client
-    eval waypipe $WP_FLAGS -s "$SOCK_CLIENT" client "$QUIET" &
+    waypipe $WP_FLAGS -s "$SOCK_CLIENT" client &
     wait_socket "$SOCK_CLIENT"
 
     # Bridge local waypipe socket to TCP
-    eval socat $SOCAT_D TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr,fork \
-        UNIX-CONNECT:"$SOCK_CLIENT" "$QUIET" &
-    sleep 0.2
+    socat $SOCAT_D TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr,fork \
+        UNIX-CONNECT:"$SOCK_CLIENT" &
+    wait_port "$PORT"
 
     # Single SSH session: remote forward + remote socat bridge + waypipe server
     # shellcheck disable=SC2029
-    ssh $SSH_TTY -R "$PORT:127.0.0.1:$PORT" "$HOST" "
+    ssh "${SSH_PROXY[@]}" $SSH_TTY -R "$PORT:127.0.0.1:$PORT" "$HOST" "
         cleanup() { kill \$(jobs -p) 2>/dev/null; rm -f '$SOCK_SERVER'; }
         trap cleanup EXIT
         rm -f '$SOCK_SERVER'
-        socat $SOCAT_D UNIX-LISTEN:$SOCK_SERVER,unlink-early TCP:127.0.0.1:$PORT $QUIET &
+        socat $SOCAT_D UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork TCP:127.0.0.1:$PORT &
         for i in \$(seq 1 30); do [ -S '$SOCK_SERVER' ] && break; sleep 0.1; done
         if [ ! -S '$SOCK_SERVER' ]; then
             echo 'Error: remote socat failed to create socket' >&2
             exit 1
         fi
         export XDG_RUNTIME_DIR=$REMOTE_XDG
-        env QT_QPA_PLATFORM=wayland $DARK_ENV waypipe $WP_FLAGS -s $SOCK_SERVER $WAYPIPE_EXTRA server $* $QUIET
+        env QT_QPA_PLATFORM=wayland XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland $DARK_ENV $USER_ENV waypipe $WP_FLAGS -s $SOCK_SERVER $WAYPIPE_EXTRA server $*
     "
 
 else
     #=== Mode L: ssh -L (Teleport compatible, multiple sessions) ===
 
-    # Clean up any stale remote socat from a previous run
-    tsh ssh $TSH_LOGIN "$HOST" -- pkill -f "socat.*$PORT.*wssh-server" 2>/dev/null || true
-    tsh ssh $TSH_LOGIN "$HOST" -- rm -f "$SOCK_SERVER" 2>/dev/null || true
-
     # Start remote socat bridge: TCP listener <-> Unix socket listener
-    eval tsh ssh $TSH_LOGIN "$HOST" -- socat $SOCAT_D \
+    tsh ssh $TSH_LOGIN "$HOST" -- socat $SOCAT_D \
         TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr \
-        UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork "$QUIET" &
+        UNIX-LISTEN:$SOCK_SERVER,unlink-early,fork &
     sleep 1
 
     # Start local waypipe client
-    eval waypipe $WP_FLAGS -s "$SOCK_CLIENT" client "$QUIET" &
+    waypipe $WP_FLAGS -s "$SOCK_CLIENT" client &
     wait_socket "$SOCK_CLIENT"
 
     # Start tunnel: local PORT -> remote PORT
-    eval tsh ssh $TSH_LOGIN -L "$PORT:127.0.0.1:$PORT" "$HOST" -- tail -f /dev/null "$QUIET" &
+    tsh ssh $TSH_LOGIN -L "$PORT:127.0.0.1:$PORT" "$HOST" -- tail -f /dev/null &
     wait_port "$PORT"
 
     # Bridge local waypipe socket to tunnel
-    eval socat $SOCAT_D TCP:127.0.0.1:$PORT \
-        UNIX-CONNECT:"$SOCK_CLIENT" "$QUIET" &
+    socat $SOCAT_D TCP:127.0.0.1:$PORT \
+        UNIX-CONNECT:"$SOCK_CLIENT" &
     sleep 0.5
 
     # Run the app — blocks until it exits
-    eval tsh ssh $TSH_LOGIN $SSH_TTY "$HOST" -- env QT_QPA_PLATFORM=wayland \
-        XDG_RUNTIME_DIR="$REMOTE_XDG" $DARK_ENV \
+    tsh ssh $TSH_LOGIN $SSH_TTY "$HOST" -- env \
+        XDG_RUNTIME_DIR="$REMOTE_XDG" QT_QPA_PLATFORM=wayland XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland $DARK_ENV $USER_ENV \
         waypipe $WP_FLAGS --unlink-socket -s "$SOCK_SERVER" \
-        $WAYPIPE_EXTRA server "$@" "$QUIET"
+        $WAYPIPE_EXTRA server "$@"
 fi
